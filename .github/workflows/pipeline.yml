@@ -1,0 +1,62 @@
+# CI/CD del CÓDIGO (no del modelo: el modelo lo reentrena y despliega Airflow).
+#   ci: en cada push y pull request, en las máquinas de GitHub.
+#   cd: solo al fusionar en main, en la VM, a través de un runner self-hosted.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    env:
+      AIRFLOW_HOME: /tmp/airflow
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: |
+          pip install "apache-airflow==3.4.0" \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.11.txt"
+          pip install -r requirements-dev.txt
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Tests (pytest)
+        run: |
+          airflow db migrate          # DagBag necesita la base de metadatos (SQLite, temporal)
+          pytest -q
+
+      - name: Las imágenes se construyen
+        run: |
+          cp .env.example .env
+          docker compose build
+
+  cd:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted            # el runner instalado en la VM (Linux ARM64)
+    steps:
+      - name: Actualizar el código en la VM
+        run: |
+          cd ~/mlops-final
+          git fetch origin main
+          git reset --hard origin/main      # data/ y .env no están en git: no se tocan
+
+      - name: Levantar / actualizar los contenedores
+        run: |
+          cd ~/mlops-final
+          docker compose up -d --build
+
+      - name: Prueba de humo
+        run: |
+          for i in $(seq 1 30); do curl -sf localhost:5000/health && break; sleep 5; done
+          for i in $(seq 1 30); do curl -sf localhost:9696/health && break; sleep 5; done
+          curl -sf localhost:5000/health && curl -sf localhost:9696/health
