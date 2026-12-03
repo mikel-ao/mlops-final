@@ -2,23 +2,46 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mlops.monitor import decide, js_categorical, js_numeric
+from mlops.monitor import decide, drift_report, prepare_drift_data
 
 
-def test_js_identical_is_zero():
-    s = pd.Series(["1", "2", "3"] * 100)
-    assert js_categorical(s, s) == pytest.approx(0, abs=1e-9)
+def _frame(pu, do, pred):
+    return pd.DataFrame({"PULocationID": pu, "DOLocationID": do, "prediction": pred})
 
 
-def test_js_disjoint_is_one():
-    assert js_categorical(pd.Series(["1"] * 50), pd.Series(["2"] * 50)) == pytest.approx(1)
-
-
-def test_js_numeric_detects_shift():
+@pytest.fixture
+def ref():
     rng = np.random.default_rng(0)
-    a = rng.normal(15, 3, 5000)
-    assert js_numeric(a, rng.normal(15, 3, 5000)) < 0.1
-    assert js_numeric(a, rng.normal(30, 3, 5000)) > 0.5
+    n = 5000
+    return _frame(rng.integers(1, 30, n), rng.integers(1, 30, n), rng.normal(15, 3, n))
+
+
+def test_rare_zones_grouped_and_predictions_clipped(ref):
+    cur = _frame([999, 1], [1, 1], [-5.0, 200.0])
+    r, c = prepare_drift_data(ref, cur, top_k=50)
+    assert c["PULocationID"].tolist() == ["otras", "1"]
+    assert c["prediction"].tolist() == [0.0, 60.0]
+    assert r["PULocationID"].dtype == object
+
+
+def test_no_drift_on_same_distribution(ref):
+    rng = np.random.default_rng(1)
+    n = 5000
+    cur = _frame(rng.integers(1, 30, n), rng.integers(1, 30, n), rng.normal(15, 3, n))
+    drift, _ = drift_report(ref, cur)
+    assert set(drift) == {"drift_pu", "drift_do", "drift_pred"}
+    assert all(v < 0.10 for v in drift.values())
+
+
+def test_drift_detected_when_zones_and_predictions_move(ref):
+    rng = np.random.default_rng(2)
+    n = 5000
+    cur = _frame(np.full(n, 132), rng.integers(1, 30, n), rng.normal(35, 3, n))
+    drift, snapshot = drift_report(ref, cur)
+    assert drift["drift_pu"] > 0.5            # todo en una zona nueva
+    assert drift["drift_do"] < 0.10           # el destino no cambia
+    assert drift["drift_pred"] > 0.5
+    assert snapshot is not None
 
 
 @pytest.mark.parametrize("args,expected", [

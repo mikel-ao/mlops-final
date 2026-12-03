@@ -19,6 +19,7 @@ MONITORING_DB_URI = os.environ.get(
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:9696")
 
 EXPERIMENT = "nyc-taxi-final"
+MONITORING_EXPERIMENT = "nyc-taxi-monitoring"   # un run por mes + informe de Evidently
 MODEL_NAME = "nyc-taxi-prediction"
 ALIAS = "best"
 CATEGORICAL = ["PULocationID", "DOLocationID"]
@@ -33,10 +34,11 @@ QUALITY_MAX_PCT_BAD_ZONE = 1.0      # % de zonas fuera de 1..265
 QUALITY_MAX_PCT_OUT_OF_MONTH = 5.0  # % de viajes con fecha de otro mes
 QUALITY_MIN_ROWS = 1000
 
-# Distancia de Jensen-Shannon a partir de la cual hay drift. Con unos miles de viajes, el
-# simple azar del muestreo ya da distancias de ~0,10 entre dos meses normales: por debajo
-# de 0,20 sería ruido. El data drift de octubre da ~0,35-0,40.
-DRIFT_THRESHOLD = 0.20
+# Distancia de Jensen-Shannon (la de Evidently, con logaritmo natural: va de 0 a ~0,83) a partir
+# de la cual hay drift. Calibrado con el año simulado: los meses normales dan como mucho
+# ~0,07 (ruido de muestreo) y el data drift de octubre ~0,28. 0,15 deja margen a los dos
+# lados. El valor por defecto de Evidently (0,10) queda demasiado cerca del ruido.
+DRIFT_THRESHOLD = 0.15
 DRIFT_MIN_FEATURES = 1              # basta con que derive una de (PU, DO, predicción)
 RMSE_MAX_RATIO = 1.10               # RMSE real / RMSE de referencia: +10 % = degradación
 PROMOTION_MIN_IMPROVEMENT = 0.01    # el challenger debe mejorar al champion al menos un 1 %

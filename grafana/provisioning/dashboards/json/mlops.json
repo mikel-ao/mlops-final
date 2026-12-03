@@ -239,7 +239,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Data drift (distancia de Jensen-Shannon)",
-      "description": "0 = misma distribución que los datos de entrenamiento de @best. Por encima de 0,20 se considera drift.",
+      "description": "Distancia de Jensen-Shannon calculada con Evidently (0 = misma distribución que los datos de entrenamiento de @best; máximo ~0,83). Por encima de 0,15 se considera drift.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "monitoring-pg"
@@ -283,7 +283,7 @@
               },
               {
                 "color": "red",
-                "value": 0.2
+                "value": 0.15
               }
             ]
           }

@@ -1,33 +1,86 @@
-"""Monitorización mensual: calidad del dato, data drift y rendimiento del modelo."""
-import numpy as np
+"""Monitorización mensual: calidad del dato, data drift y rendimiento del modelo.
+
+El drift lo calcula Evidently (métrica ValueDrift, distancia de Jensen-Shannon). Cada mes
+se guarda un run en el experimento de monitorización de MLflow con las métricas y el
+informe HTML de Evidently como artefacto (en MinIO).
+"""
+import os
+import tempfile
+
 import pandas as pd
-from scipy.spatial.distance import jensenshannon
 
 from mlops import config as C
 from mlops import db, registry
 from mlops.data import incoming_path, month_key, quality_report
 from mlops.model import rmse, to_dicts
 
+os.environ.setdefault("EVIDENTLY_DISABLE_TELEMETRY", "1")
 
-def js_categorical(ref: pd.Series, cur: pd.Series, top_k: int = 50) -> float:
-    """Distancia de Jensen-Shannon entre dos distribuciones de categorías (0 = iguales, 1 = disjuntas).
+# Columna de la tabla monthly_metrics -> columna que vigila Evidently
+DRIFT_COLUMNS = {"drift_pu": "PULocationID", "drift_do": "DOLocationID",
+                 "drift_pred": "prediction"}
+ZONE_COLUMNS = ["PULocationID", "DOLocationID"]
 
-    Las zonas fuera de las top_k más frecuentes de la referencia se agrupan en "otras": con
-    265 zonas y unos miles de viajes, las zonas raras solo añadirían ruido de muestreo.
+
+def prepare_drift_data(ref: pd.DataFrame, cur: pd.DataFrame, top_k: int = 50):
+    """Deja referencia y mes actual listos para Evidently.
+
+    Zonas: las que no están entre las top_k más frecuentes de la referencia se agrupan en
+    "otras". Con 265 zonas y unos miles de viajes, las zonas raras solo añaden ruido de
+    muestreo. Predicciones: recortadas a 0-60 min, el mismo rango que el entrenamiento.
     """
-    ref, cur = ref.astype(str), cur.astype(str)
-    top = set(ref.value_counts().index[:top_k])
-    ref = ref.where(ref.isin(top), "otras").value_counts(normalize=True)
-    cur = cur.where(cur.isin(top), "otras").value_counts(normalize=True)
-    cats = ref.index.union(cur.index)
-    return float(jensenshannon(ref.reindex(cats, fill_value=0), cur.reindex(cats, fill_value=0), base=2))
+    ref, cur = ref[list(DRIFT_COLUMNS.values())].copy(), cur[list(DRIFT_COLUMNS.values())].copy()
+    for col in ZONE_COLUMNS:
+        r, c = ref[col].astype(str), cur[col].astype(str)
+        top = set(r.value_counts().index[:top_k])
+        ref[col], cur[col] = r.where(r.isin(top), "otras"), c.where(c.isin(top), "otras")
+    for df in (ref, cur):
+        df["prediction"] = df["prediction"].astype(float).clip(0, 60)
+    return ref, cur
 
 
-def js_numeric(ref, cur, bins=np.arange(0, 62, 2)) -> float:
-    """Igual, para una variable numérica (las predicciones), agrupada en tramos de 2 minutos."""
-    p, _ = np.histogram(np.clip(ref, 0, 60), bins=bins)
-    q, _ = np.histogram(np.clip(cur, 0, 60), bins=bins)
-    return float(jensenshannon(p / p.sum(), q / q.sum(), base=2))
+def drift_report(ref: pd.DataFrame, cur: pd.DataFrame):
+    """Informe de drift de Evidently: distancia de Jensen-Shannon por columna.
+
+    Devuelve ({"drift_pu": ..., "drift_do": ..., "drift_pred": ...}, snapshot de Evidently).
+    Ojo: Evidently usa logaritmo natural, así que la distancia va de 0 a ~0,83 (no de 0 a 1).
+    """
+    from evidently import DataDefinition, Dataset, Report
+    from evidently.metrics import ValueDrift
+
+    ref, cur = prepare_drift_data(ref, cur)
+    definition = DataDefinition(categorical_columns=ZONE_COLUMNS, numerical_columns=["prediction"])
+    report = Report([ValueDrift(column=col, method="jensenshannon",
+                                threshold=C.DRIFT_THRESHOLD, nbinsx=30)
+                     for col in DRIFT_COLUMNS.values()])
+    snapshot = report.run(Dataset.from_pandas(cur, data_definition=definition),
+                          Dataset.from_pandas(ref, data_definition=definition))
+    by_column = {m["config"]["column"]: float(m["value"]) for m in snapshot.dict()["metrics"]}
+    return {key: by_column[col] for key, col in DRIFT_COLUMNS.items()}, snapshot
+
+
+def log_to_mlflow(m: dict, snapshot=None) -> None:
+    """Un run por mes en el experimento de monitorización, con el informe HTML de Evidently.
+
+    Es un registro para consultar después: si falla, la monitorización sigue adelante.
+    """
+    try:
+        import mlflow
+        mlflow.set_tracking_uri(C.MLFLOW_TRACKING_URI)
+        mlflow.set_experiment(C.MONITORING_EXPERIMENT)
+        with mlflow.start_run(run_name=m["month"]):
+            mlflow.set_tags({"month": m["month"], "decision": m["decision"],
+                             "model_version": str(m["model_version"]),
+                             "quality_ok": str(m["quality_ok"])})
+            mlflow.log_metrics({k: float(v) for k, v in m.items()
+                                if isinstance(v, (int, float)) and not isinstance(v, bool)})
+            if snapshot is not None:
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, f"evidently_drift_{m['month']}.html")
+                    snapshot.save_html(path)
+                    mlflow.log_artifact(path, artifact_path="evidently")
+    except Exception as exc:
+        print(f"No se pudo registrar la monitorización en MLflow: {exc}")
 
 
 def decide(quality_ok: bool, has_model: bool, n_pred: int, rmse_ratio, n_drifted) -> str:
@@ -53,6 +106,7 @@ def run(year: int, month: int) -> dict:
          "rmse": None, "rmse_ref": None, "rmse_ratio": None, "n_predictions": 0,
          "model_version": None}
 
+    snapshot = None
     champ = registry.champion()
     if champ is not None and q["quality_ok"]:
         preds = db.month_predictions(key)
@@ -62,9 +116,11 @@ def run(year: int, month: int) -> dict:
             ref = pd.read_parquet(champ.tags["train_data"])        # referencia grande: menos ruido
             ref = ref.sample(n=min(len(ref), 20000), random_state=C.SEED)
             ref_pred = registry.load_version(champ.version).predict(to_dicts(ref))
-            m["drift_pu"] = js_categorical(ref["PULocationID"], preds["pu_location_id"])
-            m["drift_do"] = js_categorical(ref["DOLocationID"], preds["do_location_id"])
-            m["drift_pred"] = js_numeric(ref_pred, preds["prediction"].values)
+            ref["prediction"] = ref_pred
+            cur = preds.rename(columns={"pu_location_id": "PULocationID",
+                                        "do_location_id": "DOLocationID"})
+            drift, snapshot = drift_report(ref, cur)
+            m.update(drift)
             m["n_drifted"] = sum(d > C.DRIFT_THRESHOLD
                                  for d in (m["drift_pu"], m["drift_do"], m["drift_pred"]))
             m["rmse"] = rmse(preds["duration"], preds["prediction"])
@@ -74,5 +130,6 @@ def run(year: int, month: int) -> dict:
     m["decision"] = decide(q["quality_ok"], champ is not None, m["n_predictions"],
                            m["rmse_ratio"], m["n_drifted"])
     db.upsert_metrics(m)
+    log_to_mlflow(m, snapshot)
     print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()})
     return m

@@ -45,7 +45,7 @@ Cada DAG lanza el siguiente con `TriggerDagRunOperator(wait_for_completion=True)
 | Calidad del dato | nulos ≤ 5 %, zonas fuera de 1–265 ≤ 1 %, fechas de otro mes ≤ 5 %, ≥ 1000 filas | `quality_alert`: alerta y **no se reentrena** |
 | Sin modelo | no existe `@best` | `bootstrap`: se entrena el primero |
 | Rendimiento | RMSE real / RMSE de referencia > 1,10 | `retrain_performance` |
-| Data drift | Jensen-Shannon > 0,20 en zona de recogida, de destino o predicción | `retrain_drift` |
+| Data drift | Jensen-Shannon > 0,15 (**Evidently**, `ValueDrift`) en zona de recogida, de destino o predicción | `retrain_drift` |
 | Promoción | el challenger debe mejorar al champion ≥ 1 % sobre los mismos datos | si no, `rejected` y `@best` no cambia |
 
 ## Escenario de drift simulado
@@ -76,7 +76,7 @@ docker compose ps                 # 6 servicios Up (minio-init termina y sale)
 docker compose exec airflow airflow dags unpause nyc_ingesta
 ```
 
-A partir de aquí todo va solo. Para seguirlo: Airflow (las ejecuciones), MLflow (versiones y alias) y Grafana (dashboard **NYC taxi · monitorización del modelo**).
+A partir de aquí todo va solo. Para seguirlo: Airflow (las ejecuciones), MLflow (versiones y alias; en el experimento `nyc-taxi-monitoring`, un run por mes con el informe HTML de Evidently) y Grafana (dashboard **NYC taxi · monitorización del modelo**).
 
 ## CI/CD con GitHub
 
