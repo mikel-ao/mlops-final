@@ -43,20 +43,9 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
-    command: >
-      sh -c "pip install -q boto3 && python -c \"
-      import boto3, time
-      s3 = boto3.client('s3', endpoint_url='http://minio:9000')
-      for i in range(60):
-          try:
-              s3.list_buckets(); break
-          except Exception:
-              time.sleep(2)
-      if 'mlflow' not in [b['Name'] for b in s3.list_buckets()['Buckets']]:
-          s3.create_bucket(Bucket='mlflow'); print('bucket mlflow creado')
-      else:
-          print('bucket mlflow ya existe')
-      \""
+    command: sh -c "pip install -q boto3 && python /init/minio_init.py"
+    volumes:
+      - ./docker/minio_init.py:/init/minio_init.py:ro
     depends_on: [minio]
 
   mlflow:
